@@ -2,12 +2,13 @@
 
 > At work: see [WORK.md](WORK.md) to set up from a fresh clone and run the decision-model evaluation.
 
-Index local documents into **cognee on nanolance**, keeping only vectors and provenance, never the text.
+Index local documents into **Lance tables written by nanolance**, keeping only vectors and provenance, never the text.
+docmem does not need cognee or Ladybug: its store is `docmem/kb.py` (see *The store*).
 Questions are answered by reading the cited byte ranges back from the files. Your OpenAI-compatible
 server writes the answers.
 
 ```
-docmem scan  corpus/  ──JSON lines──▶  docmem index --db kb/      (cognee: Ladybug graph + Lance vectors)
+docmem scan  corpus/  ──JSON lines──▶  docmem index --db kb/      (graph + vector tables, written by nanolance)
                                               ▲
 docmem ask / docmem eval  ── vector search ───┘ ── file:// offset+length ──▶ text ──▶ your chat model
 ```
@@ -15,11 +16,23 @@ docmem ask / docmem eval  ── vector search ───┘ ── file:// offse
 ## Setup
 
 ```sh
-uv venv && source .venv/bin/activate
-uv pip install -e ../.. -e <nanolance>/bindings/python -e .      # ../.. is this cognee fork
+bash tools/work/setup.sh      # .venv with nanolance, cognee-egress and docmem; fetches the embedding model
 ```
 
-The two cognee changes the app needs are in this fork, on this branch (see *What changed in cognee*).
+or by hand:
+
+```sh
+uv venv && source .venv/bin/activate
+uv pip install <nanolance>/bindings/python ../../cognee_egress -e .
+```
+
+Everything installed is in `pyproject.toml`: nanolance, cognee-egress (this repository, standard library only),
+numpy, pyarrow, pydantic, filelock, fastembed, openai, mwparserfromhell, rdflib and openpyxl, plus their own dependencies,
+about 45 packages in all. `azure-identity` is optional (`docmem[entra]`). The repository's `cognee` package is not
+installed.
+
+A server behind a corporate TLS proxy: set `DOCMEM_CA_BUNDLE` to the PEM file of the CA certificates to trust for the
+calls to `--api-base` (chat and embeddings).
 
 ## Use
 
@@ -95,6 +108,11 @@ A passage's identity is (file, SHA-256 of its bytes, occurrence). On a re-run:
 - Vanished passages are deleted from the graph and the vector tables.
 
 ## Measured (this sandbox: 4 slow CPU cores, no GPU)
+
+These numbers were taken with docmem 0.1, which stored through cognee (Ladybug graph); the index size row is that
+version's. On this repository's `docs/` (13 files, 133 passages) docmem 0.2 indexed in 19.5 s instead of 28.6 s and
+answered the 24 retrievals of `examples/parity_questions.txt` in 1.1 s instead of 15.4 s, with identical results
+(`tools/parity.py`, 2026-11-29).
 
 Test corpus: `tools/make_wiki_corpus.py` builds 6 markdown files of ~650 KB each (4.0 MB in all). Each holds 8 long
 Wikipedia articles, with 2,359 headings in total. `examples/wiki_questions.jsonl` has 30 questions: 22 single-fact,
@@ -189,6 +207,61 @@ indexed title to its kept categories, for evaluation. Nothing calls an LLM; cate
 "1969-07-16"). The allow-list and each rule are in `docmem/extract/wikivalues.py`; any other template is stripped
 as before, and links inside a rendered template keep their records. `wikiplain/1` stays the default, so existing
 indexes are unchanged; a document's `extractor` says which one made its passages.
+
+## Confluence pages (`scan-confluence`)
+
+The Wikipedia trick on your own Confluence: each page version is a document, the index keeps byte ranges and
+vectors, and `ask` fetches the version again to read a passage. No page text is stored.
+
+```sh
+export DOCMEM_CONFLUENCE_URL=https://confluence.corp.example   # the base of /rest/api; Cloud: https://acme.atlassian.net/wiki
+export DOCMEM_CONFLUENCE_TOKEN=...                              # Data Center personal access token (Bearer)
+# Cloud instead: DOCMEM_CONFLUENCE_USER=you@corp.example and an API token in DOCMEM_CONFLUENCE_TOKEN (Basic)
+docmem scan-confluence --space ENG --space OPS | docmem index --db ~/kb --prune
+docmem ask --db ~/kb "what is our retry budget?"
+```
+
+- **API:** the v1 content API, which Data Center, Server and Cloud all serve; read-only GETs, standard library only
+  (no new packages). The token is sent only to `DOCMEM_CONFLUENCE_URL` and never written to disk.
+  `DOCMEM_CA_BUNDLE` applies here too.
+- **Versions:** a page's URI is `<base>/spaces/<KEY>/pages/<id>?version=<n>`. `--prune` with whole spaces removes a
+  page's older versions and pages deleted from the space. `--page <id>` scans one page (never pruned around).
+- **Text:** the `confluence/1` extractor turns the page's storage format into markdown: headings, paragraphs,
+  lists, table rows (cells joined by ` | `), the code and noformat macros as fenced blocks, other macros' bodies.
+  Images, attachments, user mentions and macro parameters are dropped.
+- **Links:** labels become categories; links to pages become link targets (`<space>:<title>`), so `ask --links`
+  follows them as it follows Wikipedia links, and `ask --link-notes` names them.
+- **Self-check:** before writing anything, the first page's first passage is read back the way `ask` will read it.
+  A site that does not serve page versions as docmem expects stops the scan there, with the reason.
+- **Egress policy:** list the Confluence host for `runtime` (`ask` reads it); its role is a free label.
+- **Tested** against a stand-in for the API (`tests/test_confluence.py`), not yet against a real Confluence: the
+  self-check is what tells you on the first run.
+
+## Any MediaWiki (`scan-mediawiki`)
+
+scan-wiki's trick through a wiki's Action API instead of the Wikipedia dump: for Wikipedia without
+dumps.wikimedia.org, and for any other MediaWiki (Fandom, an internal wiki).
+
+```sh
+docmem scan-mediawiki --api https://en.wikipedia.org/w/api.php \
+    --title "Apollo program" --category "Apollo program missions" --depth 1 | docmem index --db ~/kb
+```
+
+- **Selection:** `--title` and `--titles FILE`, `--category` (article pages; `--depth N` levels of subcategories) and
+  `--links-of TITLE` (the article pages a page links to). Redirects are followed; a title is scanned once.
+- **Revisions:** each page's latest revision is a document named `<script path>/index.php?oldid=<n>`; on English
+  Wikipedia that is the URI scan-wiki writes, and both read back the same way. Other wikis are read back through
+  the `api.php` beside that `index.php`. The wikitext is extracted locally (`--extractor wikiplain/2`, as scan-wiki),
+  never rendered by the server, so the text read back is the text indexed.
+- **Links and categories** become link targets and categories, as with scan-wiki: `ask --links` follows links
+  between the scanned pages.
+- **Private wikis:** `DOCMEM_MEDIAWIKI_API` and a bot password (Special:BotPasswords) in `DOCMEM_MEDIAWIKI_USER` /
+  `DOCMEM_MEDIAWIKI_PASSWORD`; the credentials go only to that API.
+- **Politeness:** one request at a time, up to 50 pages each, with `maxlag`; HTTP 429 and "server busy" answers
+  wait and are retried. Wikimedia asks for a contact in the User-Agent: set `DOCMEM_USER_AGENT`.
+- **Self-check:** the first page's first passage is read back before anything is written, as for Confluence.
+- **--prune:** the root is the whole wiki, as with scan-wiki: pages of that wiki not in this scan leave the index.
+- **Egress policy:** list the wiki's host for `runtime` (`ask` reads revisions from it).
 
 ## SysML v2 models (`scan-sysml`)
 
@@ -330,16 +403,29 @@ docmem decide-check                     # one request: prints the parsed answer 
 - **Python:** `Decider.from_env(cache=Path("kb/decider_cache.jsonl")).decide(state, {"safe": {"type": "noul", "instructions": "Is it safe?"}})`
   returns `{name: Decision}` with `p_yes`, `probabilities`, `score`, `choice`, `confidence` and `raw`.
 
-## What changed in cognee (this fork)
+## The store
 
-1. **`DataPoint.metadata["store_index_text"] = False`** (LanceDB adapter): the index field is embedded, and the vector
-   row is stored with an empty `text`.
-2. **`Field(exclude=True)`** now survives `copy_model`. The graph-node copy can still be read for embedding, but
-   `model_dump()` leaves the field out, so graph adapters do not store it. Test:
-   `cognee/tests/unit/modules/storage/test_copy_model_exclude.py`.
+Since 0.2 docmem writes its own store, `docmem/kb.py`, instead of going through cognee and its Ladybug graph. It keeps
+the part of cognee's model docmem used, and nothing else:
 
-Cognee's own retrievers (`CHUNKS`, `RAG_COMPLETION`, …) expect stored chunk text. So `ask` does its own retrieval over
-cognee's stores: a vector search, then the graph nodes, then a read of the file.
+- **Tables**, Lance format, written by nanolance under `<db>/store/`: `graph_nodes` (id, type, name, properties as JSON),
+  `graph_edges` (source, relationship, target, properties) and one vector table per index field, `<Type>_<field>`, of
+  ids and vectors only. The keyword index stays where it was, under `<db>/system/databases/`.
+- **DataPoint**: a node's id derives from its `identity_fields`; a field holding another node (or a list of them) is
+  an edge named after the field; each `index_fields` field is embedded; a `Field(exclude=True)` field is embedded but
+  never stored. Vector rows never hold text, so passage text is in no table (`tools/check_no_text.py`).
+- **Embeddings** as cognee made them: fastembed locally or an OpenAI-compatible server; an empty text gets a zero
+  vector, and a text longer than the local model takes at once is embedded as two overlapping halves, averaged,
+  rather than cut off.
+- **No Cypher.** The graph patterns docmem matched (one or two hops by relationship name, node ids and node types) are
+  `KB.edges()` calls.
+- **Writes** hold a file lock in `<db>/store/`; reads take none. Single user.
+
+An index built by docmem 0.1 (cognee) is refused with a message: index into a new `--db`.
+
+`tools/parity.py` runs two docmem installations over one corpus (index, re-index, retrieval, then an edit with
+`--prune`) and reports where they differ. Against 0.1 on this repository's `docs/`: the same nodes, the same update
+counts after the edit, and the same top-10 passages and distances for all 24 questions, before and after.
 
 ## Alignment with a model DB
 
